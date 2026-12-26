@@ -1,6 +1,90 @@
+--- a/WebDriverAgentLib/Categories/XCUIDevice+FBHelpers.h
++++ b/WebDriverAgentLib/Categories/XCUIDevice+FBHelpers.h
+@@ -151,6 +151,14 @@
+                                error:(NSError **)error;
+ 
+ /**
++ Makes iOS restart its auto-lock countdown as if the user had touched the phone, without any effect
++ on the apps. Does nothing if the screen is already locked, so it never wakes it.
++ The system performs one event at a time and rejects the others, so do not call this while a
++ command may be running.
++ */
++- (void)fb_postponeAutoLock;
++
++/**
+  Allows to set device appearance
+ 
+  @param appearance The desired appearance value
+--- a/WebDriverAgentLib/Categories/XCUIDevice+FBHelpers.m
++++ b/WebDriverAgentLib/Categories/XCUIDevice+FBHelpers.m
+@@ -15,6 +15,7 @@
+ 
+ #import "FBErrorBuilder.h"
+ #import "FBImageUtils.h"
++#import "FBLogger.h"
+ #import "FBMacros.h"
+ #import "FBMathUtils.h"
+ #import "FBScreenshot.h"
+@@ -365,6 +366,20 @@
+   return nil == event ? NO : [self performDeviceEvent:event error:error];
+ }
+ 
++- (void)fb_postponeAutoLock
++{
++  if (fb_isLocked) {
++    return;
++  }
++  // Keyboard usage 0 means "no key", so apps ignore it, but it still counts as user activity.
++  // The system confirms it at once, whereas an event from a page it does not know, such as a
++  // vendor-defined one, holds up all other events for 5 seconds.
++  NSError *error;
++  if (![self fb_performIOHIDEventWithPage:0x07 usage:0x00 duration:0.01 error:&error]) {
++    [FBLogger logFmt:@"Cannot postpone the auto-lock: %@", error];
++  }
++}
++
+ - (BOOL)fb_setAppearance:(FBUIInterfaceAppearance)appearance error:(NSError **)error
+ {
+   SEL selector = NSSelectorFromString(@"setAppearanceMode:");
 --- a/WebDriverAgentLib/Routing/FBWebServer.m
 +++ b/WebDriverAgentLib/Routing/FBWebServer.m
-@@ -289,6 +289,8 @@
+@@ -28,6 +28,10 @@
+ 
+ static NSString *const FBServerURLBeginMarker = @"ServerURLHere->";
+ static NSString *const FBServerURLEndMarker = @"<-ServerURLHere";
++#if TARGET_OS_IOS
++// The shortest auto-lock time is 30 seconds
++static const int64_t FBAutoLockPostponeInterval = 10 * (int64_t)NSEC_PER_SEC;
++#endif
+ 
+ @interface FBWebServer ()
+ @property (nonatomic, strong) FBExceptionHandler *exceptionHandler;
+@@ -69,9 +73,24 @@
+   [self initScreenshotsBroadcaster];
+ 
+   self.keepAlive = YES;
++#if TARGET_OS_IOS
++  // The runner is in the background, where idleTimerDisabled has no effect.
++  // Commands run on the main queue as well, so the two never overlap. An NSTimer could fire
++  // while a command spins the run loop, and one of the two events would be lost.
++  dispatch_source_t autoLockTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
++  dispatch_source_set_timer(autoLockTimer, dispatch_time(DISPATCH_TIME_NOW, FBAutoLockPostponeInterval),
++                            FBAutoLockPostponeInterval, NSEC_PER_SEC);
++  dispatch_source_set_event_handler(autoLockTimer, ^{
++    [XCUIDevice.sharedDevice fb_postponeAutoLock];
++  });
++  dispatch_resume(autoLockTimer);
++#endif
+   NSRunLoop *runLoop = [NSRunLoop mainRunLoop];
+   while (self.keepAlive &&
+          [runLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate distantFuture]]);
++#if TARGET_OS_IOS
++  dispatch_source_cancel(autoLockTimer);
++#endif
+ }
+ 
+ - (BOOL)startHTTPServer
+@@ -289,6 +308,8 @@
      if (nil == strongSelf) {
        return;
      }
@@ -11,19 +95,19 @@
      // webServerDidRequestShutdown: tears down the server's socket out from under it.
 --- a/WebDriverAgentLib/Utilities/FBConfiguration.h
 +++ b/WebDriverAgentLib/Utilities/FBConfiguration.h
-@@ -162,6 +162,12 @@
+@@ -161,6 +161,12 @@
+  * Configure keyboards preference to make test running stable
   */
  - (void)configureDefaultKeyboardPreferences;
- 
++
 +/**
 + * Put 'auto-correction' and 'predictive' back to the values they had before
 + * configureDefaultKeyboardPreferences changed them. Does nothing if there is nothing to restore.
 + */
 +- (void)restoreKeyboardPreferences;
-+
+ 
  
  /**
-  * Turn on softwar keyboard forcefully for simulator.
 --- a/WebDriverAgentLib/Utilities/FBConfiguration.m
 +++ b/WebDriverAgentLib/Utilities/FBConfiguration.m
 @@ -32,8 +32,16 @@
@@ -51,10 +135,12 @@
    // Auto-Correction in Keyboards
    // 'setAutocorrectionEnabled' Was in TextInput.framework/TIKeyboardState.h over iOS 10.3
    if ([controller respondsToSelector:@selector(setAutocorrectionEnabled:)]) {
-@@ -231,6 +240,22 @@
-   dlclose(handle);
- }
+@@ -229,6 +238,22 @@
+   }
  
+   dlclose(handle);
++}
++
 +- (void)restoreKeyboardPreferences
 +{
 +  NSURL *file = self.savedKeyboardPreferencesURL;
@@ -69,12 +155,10 @@
 +  }
 +  [NSFileManager.defaultManager removeItemAtURL:file error:nil];
 +  [FBLogger logFmt:@"Restored keyboard preferences: %@", saved];
-+}
-+
+ }
+ 
  - (void)forceSimulatorSoftwareKeyboardPresence
- {
- #if TARGET_OS_SIMULATOR
-@@ -388,6 +413,61 @@
+@@ -388,7 +413,62 @@
  }
  
  #pragma mark Private
@@ -113,7 +197,7 @@
 +    [FBLogger logFmt:@"Cannot save the original keyboard preferences: %@", error];
 +  }
 +}
-+
+ 
 +- (FBConfigurationKeyboardPreference)systemKeyboardPreference:(NSString *)setting
 +{
 +  Class connectionClass = NSClassFromString(@"MCProfileConnection");
@@ -133,6 +217,7 @@
 +      return FBConfigurationKeyboardPreferenceNotSupported;
 +  }
 +}
- 
++
  - (FBConfigurationKeyboardPreference)keyboardsPreference:(nonnull NSString *)key
  {
+   Class controllerClass = NSClassFromString(controllerClassName);
