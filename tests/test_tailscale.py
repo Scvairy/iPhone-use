@@ -15,7 +15,7 @@ spec.loader.exec_module(tailscale_wda)
 class ServeTests(unittest.TestCase):
     def serve(self, install_error=None):
         """Run serve() with a fake runner until the idle timeout; return what happened, in order."""
-        events, stopped, ready = [], asyncio.Event(), iter([False])
+        events, stopped, ready = [], None, iter([False])
 
         async def install(cfg, force=True):
             events.append("install")
@@ -36,8 +36,9 @@ class ServeTests(unittest.TestCase):
             loop.call_soon_threadsafe(stopped.set)
 
         async def main():
-            nonlocal loop
-            loop = asyncio.get_running_loop()
+            nonlocal loop, stopped
+            # Python 3.9 binds an Event to the loop that exists when it is created.
+            loop, stopped = asyncio.get_running_loop(), asyncio.Event()
             await tailscale_wda.serve({"host": "127.0.0.1", "wda_port": 1, "local_port": 0, "idle_minutes": 0.0001})
 
         loop = None
