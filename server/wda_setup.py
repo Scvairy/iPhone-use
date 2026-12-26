@@ -34,6 +34,7 @@ WDA_COMMIT = "d17782422d55ff1e5e0ceb74eb1fd509cc0c35b6"
 WDA_VERSION = "16.14.0"
 WDA_REPOSITORY = "https://github.com/appium/WebDriverAgent.git"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+WDA_PATCH = Path(__file__).resolve().with_name("wda.patch")
 DEFAULT_STATE = Path.home() / ".local/share/iphone-use"
 
 
@@ -99,6 +100,10 @@ def _run(argv, timeout=12, cwd=None):
 
 def _fingerprint(config):
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+
+def _patch_id():
+    return hashlib.sha256(WDA_PATCH.read_bytes()).hexdigest()
 
 
 def _node_supported(version):
@@ -189,6 +194,26 @@ class SetupManager:
         if not dirty["ok"] or dirty["stdout"].strip():
             raise ValueError("Pinned WDA source has tracked changes. Use fetch for a clean isolated checkout; existing work is preserved.")
         return source
+
+    def _patched_dir(self):
+        """Plugin-owned copy of the pinned source with wda.patch applied; the only tree Xcode builds."""
+        return self.state_dir / "runtime/WebDriverAgent-patched"
+
+    def _prepare_patched_source(self, source, run):
+        target, stamp = self._patched_dir(), {"commit": WDA_COMMIT, "patch": _patch_id()}
+        if _read_json(target / ".iphone-use.json", {}) == stamp:
+            return
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.TemporaryDirectory(dir=target.parent, prefix=".wda-patched-") as temp:
+            tree, archive = Path(temp) / "source", Path(temp) / "source.tar"
+            tree.mkdir(mode=0o700)
+            run(["git", "-C", str(source), "archive", "--format=tar", "-o", str(archive), WDA_COMMIT])
+            run(["tar", "-xf", str(archive), "-C", str(tree)])
+            run(["patch", "-p1", "--batch", "--forward", "-d", str(tree), "-i", str(WDA_PATCH)])
+            _write_json(tree / ".iphone-use.json", stamp)
+            if target.exists():
+                shutil.rmtree(target)
+            tree.rename(target)
 
     @staticmethod
     def parse_devices(document):
@@ -397,7 +422,7 @@ class SetupManager:
 
     def _require_build(self, config):
         marker = _read_json(self.state_dir / "build.json", {})
-        if marker.get("config_fingerprint") != _fingerprint(config) or marker.get("commit") != WDA_COMMIT:
+        if marker.get("config_fingerprint") != _fingerprint(config) or marker.get("commit") != WDA_COMMIT or marker.get("patch") != _patch_id():
             raise ValueError("Run build successfully for this configuration before start; start uses test-without-building.")
 
     @staticmethod
@@ -493,6 +518,20 @@ class SetupManager:
                 continue
         return False
 
+    def _shutdown_wda(self):
+        """Let WDA put the phone's keyboard settings back before its runner is killed.
+
+        Only call this for an owned listener. A hung WDA must not prevent the stop; it
+        restores the settings on its next clean exit instead.
+        """
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(self.base_url + "/wda/shutdown", timeout=3) as response:
+                response.read(1024)
+            return True
+        except (OSError, ValueError):
+            return False
+
     def _stop_recovery_target(self, job):
         """Revalidate the private target snapshot immediately before signalling."""
         snapshot = job.get("recovery_target", {})
@@ -506,6 +545,7 @@ class SetupManager:
                 or snapshot.get("config_fingerprint") != _fingerprint(job["config"])
                 or snapshot.get("base_url") != self.base_url or not self._owns_listener(target)):
             raise ValueError("Recovery target ownership or listener changed; no process was signalled.")
+        self._shutdown_wda()
         os.killpg(target["pid"], signal.SIGTERM)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -588,8 +628,11 @@ class SetupManager:
         return {"ok": job["state"] != "failed", "job_id": job_id, "job": self._job_status(job), "next_step": "Poll setup status with this job_id; do not block MCP waiting for Xcode."}
 
     def _build_command(self, config, action):
-        return ["xcodebuild", "-project", str(Path(config["source_dir"]) / "WebDriverAgent.xcodeproj"),
-                "-scheme", "WebDriverAgentRunner", "-configuration", "Debug", "-destination", "id=" + config["udid"],
+        # In network mode Xcode cannot see the phone, so it can only build for any device.
+        generic = action == "build-for-testing" and network_target(self.state_dir)
+        destination = "generic/platform=iOS" if generic else "id=" + config["udid"]
+        return ["xcodebuild", "-project", str(self._patched_dir() / "WebDriverAgent.xcodeproj"),
+                "-scheme", "WebDriverAgentRunner", "-configuration", "Debug", "-destination", destination,
                 "-derivedDataPath", str(self.state_dir / "derived_data"), "-allowProvisioningUpdates",
                 "DEVELOPMENT_TEAM=" + config["team_id"], "CODE_SIGN_STYLE=Automatic", "CODE_SIGN_IDENTITY=Apple Development",
                 "PRODUCT_BUNDLE_IDENTIFIER=" + config["bundle_id"], "USE_PORT=" + str(config["device_port"]), action]
@@ -667,6 +710,8 @@ class SetupManager:
                         if job.get("state") not in ACTIVE_STATES:
                             continue
                         if self._owned(job):
+                            if job.get("action") in {"start", "recover"} and self._owns_listener(job):
+                                self._shutdown_wda()
                             os.killpg(job["pid"], signal.SIGTERM)
                             stopped.append(job["id"])
                         else:
@@ -810,8 +855,9 @@ def _worker(state_dir, job_id, owner_token, base_url):
                 # A failed rebuild must not leave an old success marker usable.
                 with contextlib.suppress(FileNotFoundError):
                     (manager.state_dir / "build.json").unlink()
-                run(manager._build_command(config, "build-for-testing"), cwd=source)
-                _write_json(manager.state_dir / "build.json", {"config_fingerprint": _fingerprint(config), "commit": WDA_COMMIT, "built_at": _now()})
+                manager._prepare_patched_source(source, run)
+                run(manager._build_command(config, "build-for-testing"), cwd=manager._patched_dir())
+                _write_json(manager.state_dir / "build.json", {"config_fingerprint": _fingerprint(config), "commit": WDA_COMMIT, "patch": _patch_id(), "built_at": _now()})
             else:
                 if action == "recover":
                     # /status.ready cannot verify XCTest authorization. This
@@ -855,7 +901,7 @@ def _worker(state_dir, job_id, owner_token, base_url):
                 time.sleep(0.15)
                 if forward_child.poll() is not None:
                     raise RuntimeError("USB forward failed to start; inspect the log tail.")
-                xcode = launch(manager._build_command(config, "test-without-building"), source)
+                xcode = launch(manager._build_command(config, "test-without-building"), manager._patched_dir())
                 next_status_probe = 0
                 # Keep both children owned and watch either side fail.
                 while not stopping and all(child.poll() is None for child in (forward_child, xcode)):

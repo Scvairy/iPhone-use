@@ -1,0 +1,138 @@
+--- a/WebDriverAgentLib/Routing/FBWebServer.m
++++ b/WebDriverAgentLib/Routing/FBWebServer.m
+@@ -289,6 +289,8 @@
+     if (nil == strongSelf) {
+       return;
+     }
++    // Done before responding, so the client may kill the runner as soon as it gets the response.
++    [FBConfiguration.sharedInstance restoreKeyboardPreferences];
+     [response respondWithString:@"Shutting down"];
+     // Deferred so the "Shutting down" response is written to the client before
+     // webServerDidRequestShutdown: tears down the server's socket out from under it.
+--- a/WebDriverAgentLib/Utilities/FBConfiguration.h
++++ b/WebDriverAgentLib/Utilities/FBConfiguration.h
+@@ -162,6 +162,12 @@
+  */
+ - (void)configureDefaultKeyboardPreferences;
+ 
++/**
++ * Put 'auto-correction' and 'predictive' back to the values they had before
++ * configureDefaultKeyboardPreferences changed them. Does nothing if there is nothing to restore.
++ */
++- (void)restoreKeyboardPreferences;
++
+ 
+ /**
+  * Turn on softwar keyboard forcefully for simulator.
+--- a/WebDriverAgentLib/Utilities/FBConfiguration.m
++++ b/WebDriverAgentLib/Utilities/FBConfiguration.m
+@@ -32,8 +32,16 @@
+ static NSString *const controllerClassName = @"TIPreferencesController";
+ static NSString *const FBKeyboardAutocorrectionKey = @"KeyboardAutocorrection";
+ static NSString *const FBKeyboardPredictionKey = @"KeyboardPrediction";
++static NSString *const FBSavedKeyboardPreferencesFile = @"FBSavedKeyboardPreferences.plist";
+ static NSString *const axSettingsClassName = @"AXSettings";
+ 
++// MCProfileConnection from ManagedConfiguration.framework, which TextInput.framework links
++@interface NSObject (FBProfileConnection)
+++ (instancetype)sharedConnection;
++// 1 - enabled, 2 - disabled, 0 - unknown
++- (int)effectiveBoolValueForSetting:(NSString *)setting;
++@end
++
+ @interface FBConfiguration ()
+ 
+ @property (atomic, strong) NSNumber *maxTypingFrequencyOverride;
+@@ -202,6 +210,7 @@
+   Class controllerClass = NSClassFromString(controllerClassName);
+ 
+   TIPreferencesController *controller = [controllerClass sharedPreferencesController];
++  [self saveKeyboardPreferences];
+   // Auto-Correction in Keyboards
+   // 'setAutocorrectionEnabled' Was in TextInput.framework/TIKeyboardState.h over iOS 10.3
+   if ([controller respondsToSelector:@selector(setAutocorrectionEnabled:)]) {
+@@ -231,6 +240,22 @@
+   dlclose(handle);
+ }
+ 
++- (void)restoreKeyboardPreferences
++{
++  NSURL *file = self.savedKeyboardPreferencesURL;
++  NSDictionary<NSString *, NSNumber *> *saved = [NSDictionary dictionaryWithContentsOfURL:file error:nil];
++  if (nil == saved) {
++    return;
++  }
++  for (NSString *key in @[FBKeyboardAutocorrectionKey, FBKeyboardPredictionKey]) {
++    if (nil != saved[key]) {
++      [self configureKeyboardsPreference:saved[key].boolValue forPreferenceKey:key];
++    }
++  }
++  [NSFileManager.defaultManager removeItemAtURL:file error:nil];
++  [FBLogger logFmt:@"Restored keyboard preferences: %@", saved];
++}
++
+ - (void)forceSimulatorSoftwareKeyboardPresence
+ {
+ #if TARGET_OS_SIMULATOR
+@@ -388,6 +413,61 @@
+ }
+ 
+ #pragma mark Private
++
++// A file rather than NSUserDefaults: those reach the disk seconds later, so the original
++// values would be lost if the runner was killed and reinstalled soon after it started.
++- (NSURL *)savedKeyboardPreferencesURL
++{
++  NSURL *library = [NSFileManager.defaultManager URLsForDirectory:NSLibraryDirectory inDomains:NSUserDomainMask].firstObject;
++  return [library URLByAppendingPathComponent:FBSavedKeyboardPreferencesFile];
++}
++
++- (void)saveKeyboardPreferences
++{
++  // Still present only if the previous run was killed before it could restore the values.
++  // A preference that is off now was then most likely turned off by that run, not by the user.
++  NSDictionary<NSString *, NSNumber *> *unrestored = [NSDictionary dictionaryWithContentsOfURL:self.savedKeyboardPreferencesURL error:nil];
++  NSMutableDictionary<NSString *, NSNumber *> *saved = [NSMutableDictionary dictionary];
++  NSDictionary<NSString *, NSString *> *settings = @{
++    FBKeyboardAutocorrectionKey: @"allowAutoCorrection",
++    FBKeyboardPredictionKey: @"allowPredictiveKeyboard",
++  };
++  for (NSString *key in settings) {
++    // TIPreferencesController may return this process's own stale value instead of what
++    // the user has selected in Settings, so it is only a fallback.
++    FBConfigurationKeyboardPreference current = [self systemKeyboardPreference:settings[key]];
++    if (current == FBConfigurationKeyboardPreferenceNotSupported) {
++      current = [self keyboardsPreference:key];
++    }
++    if (current != FBConfigurationKeyboardPreferenceNotSupported) {
++      saved[key] = @(current == FBConfigurationKeyboardPreferenceEnabled || unrestored[key].boolValue);
++    }
++  }
++  NSError *error;
++  if (![saved writeToURL:self.savedKeyboardPreferencesURL error:&error]) {
++    [FBLogger logFmt:@"Cannot save the original keyboard preferences: %@", error];
++  }
++}
++
++- (FBConfigurationKeyboardPreference)systemKeyboardPreference:(NSString *)setting
++{
++  Class connectionClass = NSClassFromString(@"MCProfileConnection");
++  if (![connectionClass respondsToSelector:@selector(sharedConnection)]) {
++    return FBConfigurationKeyboardPreferenceNotSupported;
++  }
++  NSObject *connection = [connectionClass sharedConnection];
++  if (![connection respondsToSelector:@selector(effectiveBoolValueForSetting:)]) {
++    return FBConfigurationKeyboardPreferenceNotSupported;
++  }
++  switch ([connection effectiveBoolValueForSetting:setting]) {
++    case 1:
++      return FBConfigurationKeyboardPreferenceEnabled;
++    case 2:
++      return FBConfigurationKeyboardPreferenceDisabled;
++    default:
++      return FBConfigurationKeyboardPreferenceNotSupported;
++  }
++}
+ 
+ - (FBConfigurationKeyboardPreference)keyboardsPreference:(nonnull NSString *)key
+ {

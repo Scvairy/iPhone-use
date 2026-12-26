@@ -219,7 +219,7 @@ class SetupTests(unittest.TestCase):
         result = self.configure(local_port=port)
         self.assertTrue(result["ok"], result)
         wda_setup._write_json(self.manager.state_dir / "build.json", {
-            "config_fingerprint": wda_setup._fingerprint(self.manager.config), "commit": wda_setup.WDA_COMMIT,
+            "config_fingerprint": wda_setup._fingerprint(self.manager.config), "commit": wda_setup.WDA_COMMIT, "patch": wda_setup._patch_id(),
         })
 
     def start_without_device(self):
@@ -277,6 +277,55 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(any("status.ready is true" in hint and "owned start job" in hint for hint in hints))
         self.assertTrue(any("Preserve external services" in hint and "pua_ready" in hint for hint in hints))
 
+    def test_stop_lets_owned_wda_restore_settings_before_killing_it(self):
+        events = []
+        for action, owns, expected in (("start", True, ["shutdown", "kill"]), ("recover", True, ["shutdown", "kill"]),
+                                       ("start", False, ["kill"]), ("build", True, ["kill"])):
+            events.clear()
+            job = dict(self.job(), action=action)
+            wda_setup._write_json(self.manager._job_path(job["id"]), job)
+            with patch.object(self.manager, "_owned", return_value=True), \
+                 patch.object(self.manager, "_owns_listener", return_value=owns), \
+                 patch.object(self.manager, "_shutdown_wda", side_effect=lambda: events.append("shutdown")), \
+                 patch.object(wda_setup.os, "killpg", side_effect=lambda *a: events.append("kill")):
+                self.assertTrue(self.manager.setup("stop")["ok"])
+            self.assertEqual(events, expected, (action, owns))
+
+    def test_shutdown_failure_does_not_raise(self):
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            self.manager = wda_setup.SetupManager(Path(self.temp.name) / "state", f"http://127.0.0.1:{unused.getsockname()[1]}")
+            self.assertFalse(self.manager._shutdown_wda())
+
+    def test_build_from_before_the_patch_must_be_rebuilt(self):
+        self.prepare_start(18100)
+        marker = wda_setup._read_json(self.manager.state_dir / "build.json")
+        self.manager._require_build(self.manager.config)
+        del marker["patch"]
+        wda_setup._write_json(self.manager.state_dir / "build.json", marker)
+        with self.assertRaisesRegex(ValueError, "build successfully"):
+            self.manager._require_build(self.manager.config)
+
+    def test_patched_source_is_a_separate_copy(self):
+        source = Path(self.temp.name) / "pinned"
+        source.mkdir()
+        (source / "file.txt").write_text("before\n")
+        wda_patch = Path(self.temp.name) / "test.patch"
+        wda_patch.write_text("--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-before\n+after\n")
+        git = ["git", "-C", str(source), "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+        for argv in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"]):
+            wda_setup.subprocess.run(git + argv, check=True, capture_output=True)
+        run = MagicMock(side_effect=lambda argv: wda_setup.subprocess.run(argv, check=True, capture_output=True))
+        with patch.object(wda_setup, "WDA_COMMIT", "HEAD"), patch.object(wda_setup, "WDA_PATCH", wda_patch):
+            self.manager._prepare_patched_source(source, run)
+            self.manager._prepare_patched_source(source, run)  # unchanged: reused
+            self.assertEqual(run.call_count, 3)
+            self.assertEqual((self.manager._patched_dir() / "file.txt").read_text(), "after\n")
+            self.assertEqual((source / "file.txt").read_text(), "before\n")
+            wda_patch.write_text(wda_patch.read_text().replace("+after", "+newer"))
+            self.manager._prepare_patched_source(source, run)
+            self.assertEqual((self.manager._patched_dir() / "file.txt").read_text(), "newer\n")
+
     def test_build_command_uses_explicit_build_for_testing_no_shell(self):
         self.configure()
         config = self.manager.config
@@ -287,6 +336,9 @@ class SetupTests(unittest.TestCase):
         self.assertIn("id=" + config["udid"], command)
         self.assertIn(str(self.manager.state_dir / "derived_data"), command)
         self.assertIn("USE_PORT=8100", command)
+        with patch.object(wda_setup, "network_target", return_value={"host": "100.64.0.1"}):
+            self.assertIn("generic/platform=iOS", self.manager._build_command(config, "build-for-testing"))
+            self.assertIn("id=" + config["udid"], self.manager._build_command(config, "test-without-building"))
 
     def test_actual_worker_completes_failure_without_blocking_caller(self):
         # Unsupported internal action exercises a real worker, private job output,
@@ -323,7 +375,11 @@ class SetupTests(unittest.TestCase):
         (source / "WebDriverAgent.xcodeproj").mkdir(parents=True)
         (source / "WebDriverAgent.xcodeproj/project.pbxproj").write_text("fixture")
         git = bin_dir / "git"
-        git.write_text(f"#!{sys.executable}\nimport sys\nif 'rev-parse' in sys.argv: print({wda_setup.WDA_COMMIT!r})\n")
+        git.write_text(f"#!{sys.executable}\nimport sys, tarfile\nif 'rev-parse' in sys.argv: print({wda_setup.WDA_COMMIT!r})\n"
+                       "if 'archive' in sys.argv: tarfile.open(sys.argv[sys.argv.index('-o') + 1], 'w').close()\n")
+        wda_patch = bin_dir / "patch"  # Applying wda.patch needs the real WDA source.
+        wda_patch.write_text("#!/bin/sh\n")
+        wda_patch.chmod(0o700)
         xcode = bin_dir / "xcodebuild"
         xcode.write_text(f"#!{sys.executable}\nimport subprocess, sys, time\nfrom pathlib import Path\n"
                          "child=subprocess.Popen([sys.executable,'-c','import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(120)'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
@@ -338,7 +394,7 @@ class SetupTests(unittest.TestCase):
         process.wait(timeout=10)
         job = wda_setup._read_json(self.manager._job_path(result["job_id"]))
         self.assertEqual(job["state"], "succeeded", job.get("error"))
-        child_pid = int((source / "child.pid").read_text())
+        child_pid = int((self.manager._patched_dir() / "child.pid").read_text())
         descendant = wda_setup._run(["ps", "-p", str(child_pid), "-o", "stat="], timeout=2)
         self.assertTrue(not descendant["stdout"].strip() or descendant["stdout"].strip().startswith("Z"))
 
@@ -352,7 +408,7 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(self.configure(local_port=self.manager.port)["ok"])
         config = self.manager.config
         wda_setup._write_json(self.manager.state_dir / "build.json", {
-            "config_fingerprint": wda_setup._fingerprint(config), "commit": wda_setup.WDA_COMMIT,
+            "config_fingerprint": wda_setup._fingerprint(config), "commit": wda_setup.WDA_COMMIT, "patch": wda_setup._patch_id(),
         })
         job = self.job()
         job.update(config=config, worker_entrypoint=str(Path(wda_setup.__file__).resolve()), base_url=self.manager.base_url)
